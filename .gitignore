@@ -1,0 +1,24 @@
+# secrets & local certs
+.env
+.env.*
+.certs/
+*.pem
+*.key
+!testdata/**
+
+# Go
+/bin/
+*.test
+*.out
+coverage.*
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
