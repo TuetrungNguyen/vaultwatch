@@ -1,0 +1,7 @@
+.git
+.certs
+.env
+.env.*
+bin
+web/node_modules
+web/.next

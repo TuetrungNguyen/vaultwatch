@@ -1,0 +1,68 @@
+# Local development stack. Start with `make up` from the repo root.
+# Phase 0 is intentionally lean (D-009): vw-server, NATS and Postgres only.
+# The dashboard is added in F.1; ClickHouse/MinIO only in Phase 4 if needed.
+#
+# All ports bind to 127.0.0.1 so nothing is exposed to your local network.
+
+name: vaultwatch
+
+services:
+  vw-server:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/vw-server.Dockerfile
+      args:
+        VERSION: ${VW_VERSION:-dev}
+        COMMIT: ${VW_COMMIT:-none}
+    ports:
+      - "127.0.0.1:8200:8200"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/vw-server", "-healthcheck", "-addr", "0.0.0.0:8200"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    depends_on:
+      nats:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  nats:
+    image: nats:2.10-alpine
+    command: ["--jetstream", "--store_dir", "/data", "--http_port", "8222"]
+    ports:
+      - "127.0.0.1:4222:4222"
+      - "127.0.0.1:8222:8222"
+    volumes:
+      - nats-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: vaultwatch
+      POSTGRES_DB: vaultwatch
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run "make env" to create .env}
+    # log_connections feeds the credential lineage detector (P1.11, VW-002).
+    command: ["postgres", "-c", "log_connections=on", "-c", "log_disconnections=on"]
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vaultwatch -d vaultwatch"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  nats-data:
+  pg-data:
