@@ -54,10 +54,10 @@
 
 | Field | Value |
 |---|---|
-| **Current phase** | Phase 0 — Lean repo & scaffolding (roadmap re-planned to vertical slice, see D-008) |
-| **Last completed task** | — |
-| **Next task** | P0.1 |
-| **Build status** | No code yet |
+| **Current phase** | Phase 0 complete → starting Phase 1 — Vertical slice |
+| **Last completed task** | P0.5 |
+| **Next task** | P1.1 (storage interface + memory/Pebble backends) |
+| **Build status** | `make test`, `golangci-lint`, `gosec` pass locally; CI green on `phase-0` (run 51149371138) |
 | **Blockers** | None |
 | **Last updated** | 2026-12-22 |
 
@@ -390,11 +390,11 @@ server holds the session (httpOnly, Secure, SameSite=Strict cookie) and calls vw
 > The original layer-by-layer roadmap is in git history (commit `b33bfb1`).
 
 ### Phase 0 — Lean repo & scaffolding
-- [ ] P0.1 — Monorepo layout per §11, Go module `github.com/TuetrungNguyen/vaultwatch`, `Makefile` (`build, test, lint, up, down, certs`), `cmd/vw-server` serving `/v1/sys/health` — `make build` succeeds, health returns 200
-- [ ] P0.2 — Docker Compose with **vw-server, NATS (JetStream), Postgres 16 only** (D-009); multi-stage non-root vw-server image; health checks — `make up` starts all containers healthy
-- [ ] P0.3 — GitHub Actions CI: `go vet`, `golangci-lint`, `go test -race`, `govulncheck`, `gosec`, image build — CI green on main
-- [ ] P0.4 — `make certs` via `cmd/vw-devca` (Go, stdlib `crypto/x509`): dev CA + server/client certs into gitignored `./.certs/` — certs verify against CA
-- [ ] P0.5 — README with pitch, architecture diagram, quickstart
+- [x] P0.1 — Monorepo layout per §11, Go module `github.com/TuetrungNguyen/vaultwatch`, `Makefile` (`build, test, lint, up, down, certs`), `cmd/vw-server` serving `/v1/sys/health` — `make build` succeeds, health returns 200 (done 2026-12-22, commit 2bc5b75)
+- [x] P0.2 — Docker Compose with **vw-server, NATS (JetStream), Postgres 16 only** (D-009); multi-stage non-root vw-server image; health checks — `make up` starts all containers healthy (done 2026-12-22, commit efd0a81)
+- [x] P0.3 — GitHub Actions CI: `go vet`, `golangci-lint`, `go test -race`, `govulncheck`, `gosec`, image build — CI green (done 2026-12-22, commit 5e97d6c; green on `phase-0`, main after merge)
+- [x] P0.4 — `make certs` via `cmd/vw-devca` (Go, stdlib `crypto/x509`): dev CA + server/client certs into gitignored `./.certs/` — certs verify against CA (done 2026-12-22, commit 95e9f4a)
+- [x] P0.5 — README with pitch, architecture diagram, quickstart (done 2026-12-22, commit 8a0d2bb)
 
 ### Phase 1 — Vertical slice (MAIN DEMO, thin)
 *Ends with: the stolen-credential demo from §2.2 working from the command line.*
@@ -483,7 +483,11 @@ server holds the session (httpOnly, Secure, SameSite=Strict cookie) and calls vw
 
 | Component | Status | Key files | Notes |
 |---|---|---|---|
-| Repo scaffolding | Not started | — | — |
+| Repo scaffolding | Done (P0) | `Makefile`, `go.mod`, `.golangci.yml`, `.github/workflows/ci.yml` | `make help` lists targets. CI runs on every branch push: test (race + coverage), lint (golangci-lint v2), security (govulncheck + gosec), docker (build + smoke test). Lint uses `std-error-handling` preset so deferred `Close()` needn't be checked |
+| HTTP server skeleton | Done (P0) | `internal/server/server.go`, `cmd/vw-server/main.go` | stdlib `net/http` ServeMux with method patterns (`GET /v1/sys/health`); hardened timeouts; security headers middleware (no-store, nosniff, DENY, CSP). `-healthcheck` flag lets the distroless image probe itself. Graceful shutdown on SIGTERM. chi not added yet: stdlib routing is enough so far (revisit in P1) |
+| CLI skeleton | Done (P0) | `cmd/vw/main.go` | `vw version`, `vw status` ($VW_ADDR, validated as http(s) URL). Plain `os.Args` switch until cobra in P2.7 |
+| Dev CA | Done (P0) | `internal/devca/`, `cmd/vw-devca/main.go` | ECDSA P-256, 128-bit random serials, CA has MaxPathLen 0, leaves never outlive CA, keys PKCS#8 with 0600 perms, atomic writes. Idempotent (reuses existing CA unless `-force`). Components list in `internal/devca/components.go`: vw-server (server auth; SANs vw-server, localhost, 127.0.0.1, ::1), vw-cli, vw-responder, dashboard (client auth). Tests include a real TLS 1.3 mTLS handshake |
+| Local stack | Done (P0) | `deploy/compose/docker-compose.yml`, `deploy/docker/vw-server.Dockerfile` | vw-server (distroless nonroot, read-only rootfs, cap_drop ALL, ~17 MB), NATS 2.10 with JetStream, Postgres 16 with `log_connections=on`. Ports bound to 127.0.0.1. `make env` writes `.env` with a random `POSTGRES_PASSWORD` (0600, gitignored) |
 | Storage | Not started | — | — |
 | Crypto / keyring | Not started | — | — |
 | Seal / unseal | Not started | — | — |
@@ -503,6 +507,12 @@ server holds the session (httpOnly, Secure, SameSite=Strict cookie) and calls vw
 | Responder | Not started | — | — |
 | Dashboard | Not started | — | — |
 | Raft HA | Not started | — | — |
+
+### 10.1 Environment notes for agents
+- **Cloud (Claude Code) containers:** the Docker daemon is not running by default. Start it with `dockerd > /tmp/dockerd.log 2>&1 &`, wait a few seconds, then `make up` works.
+- `govulncheck` cannot reach `vuln.go.dev` from the cloud container's network allowlist; rely on the CI `security` job for it.
+- `golangci-lint` is not preinstalled: `go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest`, then add `$(go env GOPATH)/bin` to PATH.
+- Work happens on phase branches (`phase-0`, `phase-1`, ...); CI runs on every push. Merge to `main` when a phase is done.
 
 ---
 
@@ -590,3 +600,4 @@ vaultwatch/
 
 - 2026-12-22 — Claude — Created AGENTS.md with full plan, specs, roadmap; repo initialized — (none)
 - 2026-12-22 — Claude — Re-planned roadmap to vertical slice (D-008); lean infra (D-009); audit group commit + signed checkpoints (D-010, D-011); HA fallback (D-012); Go dev CA (D-013); updated §3, §4, §5.6, §6.5, §9 — (none)
+- 2026-12-22 — Claude — Completed Phase 0 on branch `phase-0`: Go skeleton + health endpoint, CLI, Makefile, lean compose stack, CI (green), dev CA, README; added §10.1 environment notes — P0.1–P0.5
