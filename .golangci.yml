@@ -1,0 +1,24 @@
+version: "2"
+
+linters:
+  # "standard" = errcheck, govet, ineffassign, staticcheck, unused
+  default: standard
+  enable:
+    - gosec        # security issues
+    - bodyclose    # unclosed HTTP response bodies
+    - errorlint    # correct error wrapping/comparison
+    - misspell
+    - revive
+    - noctx        # HTTP requests without context
+  exclusions:
+    presets:
+      - std-error-handling   # allows unchecked defer x.Close() etc.
+      - common-false-positives
+    rules:
+      - path: _test\.go
+        linters: [gosec, noctx]
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

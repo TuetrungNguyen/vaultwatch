@@ -1,0 +1,55 @@
+name: ci
+
+on:
+  push:            # every branch, so phase branches get checked before merge
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race -count=1 -coverprofile=coverage.out ./...
+      - run: go tool cover -func=coverage.out | tail -1
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: latest
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: govulncheck (known vulnerabilities)
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - name: gosec (static security scan)
+        run: go run github.com/securego/gosec/v2/cmd/gosec@latest -quiet ./...
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build vw-server image
+        run: docker build -f deploy/docker/vw-server.Dockerfile -t vaultwatch/vw-server:ci .
+      - name: Smoke test
+        run: |
+          docker run -d --name vw -p 127.0.0.1:8200:8200 vaultwatch/vw-server:ci
+          for i in $(seq 1 20); do curl -fs http://127.0.0.1:8200/v1/sys/health && exit 0; sleep 1; done
+          docker logs vw; exit 1
