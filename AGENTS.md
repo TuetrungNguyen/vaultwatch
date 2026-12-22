@@ -54,7 +54,7 @@
 
 | Field | Value |
 |---|---|
-| **Current phase** | Phase 0 — Repo & scaffolding |
+| **Current phase** | Phase 0 — Lean repo & scaffolding (roadmap re-planned to vertical slice, see D-008) |
 | **Last completed task** | — |
 | **Next task** | P0.1 |
 | **Build status** | No code yet |
@@ -124,7 +124,7 @@ contains the damage automatically.*
    │     ├─► vw-detector    → stateless rules + stateful sliding windows                │
    │     ├─► vw-correlator  → credential lineage (issued vs. used)                      │
    │     ├─► vw-chainverify → continuous audit hash-chain verification                  │
-   │     └─► Storage: ClickHouse (hot) + MinIO/S3 (cold archive)                        │
+   │     └─► Event store: Postgres tables  (→ ClickHouse hot + MinIO cold in Phase 4)   │
    └──────────────────────────────────────┬──────────────────────────────────────────────┘
                                           ▼  alerts.*
    ┌────────────────────── RESPONSE PLANE ──────────────────────────────────────────────┐
@@ -133,7 +133,7 @@ contains the damage automatically.*
    └──────────────────────────────────────┬──────────────────────────────────────────────┘
                                           ▼
    ┌────────────────────── PRESENTATION ────────────────────────────────────────────────┐
-   │  Dashboard (Next.js) ◄─► BFF API (in Next.js server / Go) ◄─► vw-server, ClickHouse │
+   │  Dashboard (Next.js) ◄─► BFF API (in Next.js server / Go) ◄─► vw-server, event store│
    │  Live updates via Server-Sent Events                                               │
    └────────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -142,7 +142,8 @@ contains the damage automatically.*
 1. **The secrets plane is CP and the detection plane is AP.** Secret reads must be consistent and
    may become unavailable during a partition. Detection can lag, but it must eventually see every event.
 2. **The audit log must never be dropped silently, and it must never block reads indefinitely.** Each
-   vw-server node writes audit events to a local durable buffer (WAL) first, then ships them asynchronously.
+   vw-server node writes audit events to a local durable buffer (WAL) first, using **group commit**
+   (one writer goroutine, one fsync per batch; see §5.6), then ships them asynchronously.
    If the buffer fills, the node **fails closed** for writes and alerts. This is configurable and documented in the threat model.
 3. **Detectors are idempotent.** Events carry a globally unique `event_id`. Consumers deduplicate.
 4. **Partition the stream by identity**, so each identity's stateful windows live on one consumer.
@@ -161,8 +162,8 @@ contains the damage automatically.*
 | Public API | HTTP/JSON over mTLS (`net/http` + chi) | Easy for CLI/curl/demo clients |
 | Internal RPC | **gRPC + Protocol Buffers** over mTLS | Typed contracts between responder ↔ server |
 | Stream | **NATS JetStream** | Go-native, simple ops, durable consumers. Kafka noted as alternative (ADR-002) |
-| Event store | **ClickHouse** | Fast time-series queries for dashboard and investigation |
-| Cold storage | MinIO (S3-compatible) | Archive of raw events and audit segments |
+| Event store | **Postgres** (behind an `EventStore` interface) → **ClickHouse** in Phase 4 | Postgres is already running for dynamic creds; switch only when load tests show it's needed (D-009) |
+| Cold storage | MinIO (S3-compatible), Phase 4 | Archive of raw events and audit segments |
 | Dynamic creds target | PostgreSQL 16 | Realistic target, with connection logging for lineage |
 | Frontend | **Next.js (App Router) + React + TypeScript + Tailwind + DaisyUI** | Author's frontend stack |
 | Graph viz | React Flow | Credential lineage graph |
@@ -199,7 +200,7 @@ DEK ──AES-256-GCM──► secret payloads
 |---|---|---|
 | `token` | Root/break-glass, internal | Tokens are random 32 bytes, stored as SHA-256 hash, TTL + max TTL |
 | `approle` | Services | `role_id` + `secret_id` → short-lived token. `secret_id` can be single-use and CIDR-bound |
-| `oidc` (stretch) | Humans via dashboard | Phase 6 |
+| `oidc` (stretch) | Humans via dashboard | P5.7 |
 
 Tokens carry: `accessor`, `policies[]`, `ttl`, `expires_at`, `bound_cidrs[]`, `identity_id`, `parent`.
 Revoking a parent revokes its children (token tree).
@@ -244,21 +245,22 @@ Every request produces exactly one audit entry (request and response folded toge
   "result": {"status": 200, "policy_denied": false, "lease_id": "database/creds/orders-ro/abc", "cred_username": "v-orders-ro-8f3a21bc"},
   "flags": {"canary": false, "root_token": false},
   "prev_hash": "sha256:9a7e..",
-  "hash": "sha256:41b0..",
-  "sig": "ed25519:...."
+  "hash": "sha256:41b0.."
 }
 ```
-- `hash = SHA-256(canonical_json(entry without hash, sig) )`, chained via `prev_hash`.
-- Each node signs with its own Ed25519 audit key. Public keys are published at `/v1/sys/audit/keys`.
+- `hash = SHA-256(canonical_json(entry without hash))`, chained via `prev_hash`.
+- **Signed checkpoints (D-011):** instead of signing every entry, the node signs the current chain head every N entries (default 256) or every 100 ms, whichever comes first:
+  `{"type":"audit.checkpoint","node_id":"vw-1","seq":18240,"head_hash":"sha256:..","ts":"..","sig":"ed25519:.."}`.
+  Checkpoints are written into the chain itself, so they are shipped and verified like any entry. This is the Certificate Transparency model: same tamper evidence, a fraction of the signing work. Each node has its own Ed25519 audit key; public keys are published at `/v1/sys/audit/keys`.
 - **Secret values and tokens are never logged.** Sensitive fields are HMAC'd with a per-cluster audit HMAC key. `path_plain` can be disabled by config.
-- Write path: append to local audit WAL → fsync → respond to client → shipper publishes to `audit.<node_id>` on JetStream.
+- **Write path with group commit (D-010):** request handlers send entries over a channel to a single writer goroutine. The writer assigns `seq` and `prev_hash`, appends a batch to the WAL, calls fsync **once per batch**, then releases every waiting handler. Each request still waits until its entry is durable before responding; only the fsync cost is shared. Batch closes at 128 entries or 2 ms. The shipper then publishes to `audit.<node_id>` on JetStream.
 
 ### 5.7 Lease manager
 - Every dynamic secret and token has a lease: `lease_id, issued_at, ttl, max_ttl, renewable, identity_id`.
 - An expiry heap processes expirations. Revocation is idempotent and retried with backoff.
 - API: `PUT /v1/sys/leases/renew`, `PUT /v1/sys/leases/revoke`, `PUT /v1/sys/leases/revoke-prefix`, **`PUT /v1/sys/leases/revoke-identity`** (used by playbooks).
 
-### 5.8 High availability (Phase 5)
+### 5.8 High availability (Phase 4)
 - 3 or 5 nodes, `hashicorp/raft`. Writes go to the leader. Followers forward requests (or redirect).
 - Lease expiry runs on the leader only. After a leadership change, the new leader rebuilds its heap from storage.
 - Each node keeps its own audit chain (per-node chains avoid cross-node ordering problems).
@@ -312,8 +314,9 @@ response: [notify, throttle_identity]
 3. If `src_ip ∉ allowed set(issued_src_ip, configured sidecar/proxy IPs)` → alert with both events attached.
 
 ### 6.5 Storage
-- `vw-normalizer` batch-inserts into ClickHouse tables `events`, `alerts`, and `audit_entries`.
-- Hourly segments are archived to MinIO as compressed NDJSON, along with the segment's first and last hash for later verification.
+- `vw-normalizer` batch-inserts through an `EventStore` interface into tables `events`, `alerts`, and `audit_entries`.
+- **Phases 1–3:** Postgres implementation (a separate `vw_events` database on the same Postgres instance, indexed on `ts`, `identity_id`, `cred_username`).
+- **Phase 4:** ClickHouse implementation, adopted only if k6 load tests show Postgres is the bottleneck. Hourly segments archived to MinIO as compressed NDJSON, with each segment's first and last hash for later verification.
 
 ---
 
@@ -335,7 +338,7 @@ server holds the session (httpOnly, Secure, SameSite=Strict cookie) and calls vw
 **Pages**
 | Route | Purpose |
 |---|---|
-| `/login` | Token/AppRole login (OIDC in Phase 6) |
+| `/login` | Token/AppRole login (OIDC in P5.7) |
 | `/` Overview | Seal status, cluster health, active leases, open alerts, time-to-contain p95, events/sec |
 | `/secrets` | Browse KV paths and versions. **Values masked by default.** "Reveal" is an explicit action that is audited |
 | `/leases` | Active leases by identity. Manual revoke |
@@ -355,7 +358,7 @@ server holds the session (httpOnly, Secure, SameSite=Strict cookie) and calls vw
 
 ---
 
-## 8. Threat Model (summary — full version in `docs/threat-model.md`, Phase 6)
+## 8. Threat Model (summary — full version in `docs/threat-model.md`, P5.1)
 
 **Assets:** secret payloads, root/unseal keys, tokens, audit log integrity, detection availability.
 
@@ -379,53 +382,62 @@ server holds the session (httpOnly, Secure, SameSite=Strict cookie) and calls vw
 
 > Phases are ordered. Each phase ends in a **runnable, demoable** state.
 > Task format: `- [ ] ID — description — acceptance criteria`.
+>
+> **Strategy: vertical slice first (D-008).** Phase 1 builds a *thin* version of every plane
+> (secrets → audit → stream → detect → respond) so the headline demo (§2.2) works early.
+> Later phases deepen each plane. When a slice task says "basic", build only what the demo
+> needs, and leave hooks (interfaces, TODO task IDs) for the later phase that completes it.
+> The original layer-by-layer roadmap is in git history (commit `b33bfb1`).
 
-### Phase 0 — Repo & scaffolding
-- [ ] P0.1 — Monorepo layout per §11, Go module `github.com/<user>/vaultwatch`, `Makefile` (`build, test, lint, up, down, certs`) — `make build` succeeds
-- [ ] P0.2 — Docker Compose skeleton (vw-server, nats, postgres, clickhouse, minio, dashboard) — `make up` starts all containers healthy
-- [ ] P0.3 — GitHub Actions CI: `go vet`, `golangci-lint`, `go test -race`, `govulncheck`, `gosec`, frontend lint/typecheck — CI green on main
-- [ ] P0.4 — `make certs`: dev CA + per-component certs (Go tool or `step` CLI), output to gitignored `./.certs/` — certs verify against CA
+### Phase 0 — Lean repo & scaffolding
+- [ ] P0.1 — Monorepo layout per §11, Go module `github.com/TuetrungNguyen/vaultwatch`, `Makefile` (`build, test, lint, up, down, certs`), `cmd/vw-server` serving `/v1/sys/health` — `make build` succeeds, health returns 200
+- [ ] P0.2 — Docker Compose with **vw-server, NATS (JetStream), Postgres 16 only** (D-009); multi-stage non-root vw-server image; health checks — `make up` starts all containers healthy
+- [ ] P0.3 — GitHub Actions CI: `go vet`, `golangci-lint`, `go test -race`, `govulncheck`, `gosec`, image build — CI green on main
+- [ ] P0.4 — `make certs` via `cmd/vw-devca` (Go, stdlib `crypto/x509`): dev CA + server/client certs into gitignored `./.certs/` — certs verify against CA
 - [ ] P0.5 — README with pitch, architecture diagram, quickstart
 
-### Phase 1 — Core secrets manager (single node)
-- [ ] P1.1 — Storage interface + Pebble backend (`Get/Put/Delete/List`), with tests
-- [ ] P1.2 — Crypto package: AES-256-GCM seal/open with AAD, keyring with versioned DEKs — unit tests incl. AAD-mismatch failure
-- [ ] P1.3 — Shamir split/combine + `operator init` / `unseal` / `seal` — sealed server rejects requests with 503
-- [ ] P1.4 — Token auth: create/lookup/renew/revoke, hashed storage, TTLs, token tree revocation
-- [ ] P1.5 — Policy engine (YAML, globs, deny-wins) — table-driven tests
-- [ ] P1.6 — KV engine (versioned, soft delete, destroy, list)
-- [ ] P1.7 — Audit device: canonical JSON, hash chain, Ed25519 signing, local WAL, HMAC of sensitive fields — `vw audit verify <file>` CLI detects a modified line
-- [ ] P1.8 — `vw` CLI (login, kv get/put, token create, operator init/unseal)
-- [ ] P1.9 — mTLS on public API
-- [ ] P1.10 — Integration test: init → unseal → write → read → audit verify
+### Phase 1 — Vertical slice (MAIN DEMO, thin)
+*Ends with: the stolen-credential demo from §2.2 working from the command line.*
+- [ ] P1.1 — Storage interface + in-memory and Pebble backends, with tests
+- [ ] P1.2 — Crypto: AES-256-GCM seal/open with path-bound AAD, versioned keyring — tests incl. AAD-mismatch and tamper failures
+- [ ] P1.3 — **Dev-mode seal**: single generated root key held in memory, `-dev` flag; sealed-mode middleware (503) in place for P2.1 — server refuses requests until unsealed
+- [ ] P1.4 — Token auth (basic): create/lookup/revoke, SHA-256 hashed storage, TTL
+- [ ] P1.5 — Policy engine (YAML, globs, deny-wins, path cleaning) — table-driven tests
+- [ ] P1.6 — KV engine (basic): put/get latest/delete/list, encrypted with AAD
+- [ ] P1.7 — Audit device: canonical JSON, hash chain, HMAC of sensitive fields, WAL with **group commit** (§5.6); `vw audit verify` detects an edited line
+- [ ] P1.8 — Lease manager (basic): expiry heap, revoke, revoke-identity
+- [ ] P1.9 — Database engine: Postgres role templates, `v-<role>-<hex>` usernames, revoke = `DROP ROLE` + `pg_terminate_backend`
+- [ ] P1.10 — Audit shipper: WAL → JetStream `audit.<node>`, at-least-once with resume offset
+- [ ] P1.11 — Postgres log shipper (`log_connections=on`) → `telemetry.pg.*`
+- [ ] P1.12 — Normalizer → `events.*` + Postgres `EventStore`
+- [ ] P1.13 — Minimal rule engine (`match` + `lineage` types) + correlator (NATS KV issue map) + rule **VW-002**
+- [ ] P1.14 — gRPC `ResponseService.RevokeLease/RevokeIdentity` (proto in `api/proto/`), scoped responder token; `vw-responder` executes rule responses and records time-to-contain
+- [ ] P1.15 — Minimal `vw` CLI: `login`, `kv get/put`, `creds get`, `audit verify`
+- [ ] P1.16 — `scripts/attacks/stolen-cred.sh` (attacker container) + end-to-end test: stolen cred used from another container → lease revoked, session terminated, time-to-contain < 3s
 
-### Phase 2 — Pipeline + first detections
-- [ ] P2.1 — Audit shipper: WAL → JetStream `audit.<node>` with at-least-once + resume offset
-- [ ] P2.2 — vw-normalizer → `events.*` + ClickHouse insert
-- [ ] P2.3 — Rule loader + engine for `match` and `threshold` types (sliding windows, group_by)
-- [ ] P2.4 — Rules VW-003, VW-005, VW-007 + alert publishing to `alerts.*`
-- [ ] P2.5 — vw-chainverify + VW-006
-- [ ] P2.6 — Webhook/Slack notifier
-- [ ] P2.7 — Detection tests: replay recorded event fixtures → expected alerts
+### Phase 2 — Harden the core
+- [ ] P2.1 — Shamir split/combine (GF(256)) + `operator init/unseal/seal`; dev mode no longer the default
+- [ ] P2.2 — Signed audit checkpoints (Ed25519, every 256 entries / 100 ms, D-011), `/v1/sys/audit/keys`; `vw audit verify` checks signatures
+- [ ] P2.3 — mTLS on public API, internal gRPC, and NATS (TLS 1.3, client certs from P0.4)
+- [ ] P2.4 — KV versioning: `?version=N`, soft delete, destroy, `max_versions`, metadata list
+- [ ] P2.5 — Token tree revocation, bound CIDRs, renew, max TTL
+- [ ] P2.6 — AppRole auth (role_id/secret_id, single-use, CIDR binding)
+- [ ] P2.7 — Full `vw` CLI (cobra): token, policy, operator, kv metadata commands
+- [ ] P2.8 — Integration test: init → unseal (3 of 5) → policy → limited token → write → read → 403 on denied path → audit verify
+- [ ] P2.9 — Audit WAL fail-closed behavior + alert when buffer > 80%
 
-### Phase 3 — Dynamic credentials + lineage
-- [ ] P3.1 — AppRole auth (role_id/secret_id, single-use, CIDR binding)
-- [ ] P3.2 — Lease manager (expiry heap, renew, revoke, revoke-prefix, revoke-identity)
-- [ ] P3.3 — Database engine: Postgres role templates, `v-<role>-<hex>` usernames, revoke = drop role + terminate sessions
-- [ ] P3.4 — vw-shipper for Postgres logs (`log_connections`) → `telemetry.pg.*`
-- [ ] P3.5 — vw-correlator + VW-002 lineage rule (NATS KV-backed issue map)
-- [ ] P3.6 — VW-008 rule
+### Phase 3 — Detection breadth
+- [ ] P3.1 — `threshold` rule type with sliding windows + `group_by`; rules VW-003, VW-005, VW-007
+- [ ] P3.2 — `sequence` rule type + VW-004
+- [ ] P3.3 — Canary (honeytoken) engine + VW-001
+- [ ] P3.4 — `vw-chainverify` (continuous chain + checkpoint verification) + VW-006
+- [ ] P3.5 — VW-008 (revoked credential still attempting login)
+- [ ] P3.6 — Responder: alert dedupe, dry-run vs. enforce, actions `RotateSecret, LockRole, ExpireToken, BlockSource, FreezeWrites`
+- [ ] P3.7 — Webhook/Slack notifier
+- [ ] P3.8 — Detection tests: replay recorded event fixtures → expected alerts
+- [ ] P3.9 — Prometheus metrics: time-to-contain histogram, consumer lag, audit buffer fill
 
-### Phase 4 — Closed-loop response + honeytokens (MAIN DEMO)
-- [ ] P4.1 — gRPC `ResponseService` in vw-server (proto in `api/proto/`), scoped responder token
-- [ ] P4.2 — vw-responder: dedupe, playbook execution, dry-run vs. enforce, audit of actions
-- [ ] P4.3 — Canary engine + VW-001
-- [ ] P4.4 — Sequence rule type + VW-004
-- [ ] P4.5 — Time-to-contain metric (Prometheus endpoint + stored per alert)
-- [ ] P4.6 — `scripts/attacks/`: scripted attacks in a separate "attacker" container
-- [ ] P4.7 — End-to-end test: stolen cred used from attacker container → revoked, session terminated, < 3s
-
-### Phase F — Frontend (start after P2 is done; can run in parallel with P3/P4)
+### Phase F — Frontend (start after Phase 1; can run in parallel with Phases 2–3)
 - [ ] F.1 — Next.js app scaffold (TS, Tailwind, DaisyUI), Dockerfile, added to compose
 - [ ] F.2 — BFF auth: login → httpOnly session cookie; server-side vw-server client; CSRF + CSP middleware
 - [ ] F.3 — Overview page (health, seal status, counters)
@@ -439,30 +451,31 @@ server holds the session (httpOnly, Secure, SameSite=Strict cookie) and calls vw
 - [ ] F.11 — Policies page with YAML editor + validation
 - [ ] F.12 — Playwright E2E tests for login, reveal, alert flow
 
-### Phase 5 — HA & hardening
-- [ ] P5.1 — Raft FSM over storage; 3-node compose profile
-- [ ] P5.2 — Request forwarding to leader; lease manager leader-only + rebuild on failover
-- [ ] P5.3 — Chaos test: kill leader during lease revocation → revocation completes
-- [ ] P5.4 — mTLS on every internal hop (NATS, gRPC, ClickHouse)
-- [ ] P5.5 — Audit WAL fail-closed behavior + alert when buffer > 80%
+### Phase 4 — HA & scale
+- [ ] P4.1 — Raft FSM over storage; 3-node compose profile (fallback if short on time: etcd storage backend, see D-012)
+- [ ] P4.2 — Request forwarding to leader; lease manager leader-only + rebuild on failover
+- [ ] P4.3 — Chaos test: kill leader during lease revocation → revocation completes
+- [ ] P4.4 — k6 load tests: secret reads/sec, events/sec through pipeline; record p50/p95/p99
+- [ ] P4.5 — ClickHouse `EventStore` implementation, **only if P4.4 shows Postgres is the bottleneck** (record the numbers either way in §10)
+- [ ] P4.6 — MinIO archive of hourly event/audit segments with first/last hash
 
-### Phase 6 — Show your work
-- [ ] P6.1 — `docs/threat-model.md` (full STRIDE per trust boundary, with diagrams)
-- [ ] P6.2 — `docs/adr/` — formal ADRs for the major decisions in §12
-- [ ] P6.3 — k6 load tests: secret reads/sec, events/sec through pipeline; publish p50/p95/p99 in README
-- [ ] P6.4 — Self-pentest report `docs/pentest.md` (findings → fixes → retest)
-- [ ] P6.5 — Recorded demo GIF/video in README
-- [ ] P6.6 — Blog-style write-up `docs/writeup.md`
-- [ ] P6.7 — OIDC login for dashboard (stretch)
+### Phase 5 — Show your work
+- [ ] P5.1 — `docs/threat-model.md` (full STRIDE per trust boundary, with diagrams)
+- [ ] P5.2 — `docs/adr/` — formal ADRs for the major decisions in §12
+- [ ] P5.3 — Publish load-test results (from P4.4) in README
+- [ ] P5.4 — Self-pentest report `docs/pentest.md` (findings → fixes → retest)
+- [ ] P5.5 — Recorded demo GIF/video in README
+- [ ] P5.6 — Blog-style write-up `docs/writeup.md`
+- [ ] P5.7 — OIDC login for dashboard (stretch)
 
-### Phase 7 — Stretch
-- [ ] P7.1 — Kubernetes manifests / Helm chart; Kubernetes service-account auth method
-- [ ] P7.2 — Mock AWS STS-style dynamic credentials engine
-- [ ] P7.3 — Kafka backend option behind the stream interface
-- [ ] P7.4 — ML-free anomaly baseline (per-identity typical paths/hours)
+### Phase 6 — Stretch
+- [ ] P6.1 — Kubernetes manifests / Helm chart; Kubernetes service-account auth method
+- [ ] P6.2 — Mock AWS STS-style dynamic credentials engine
+- [ ] P6.3 — Kafka backend option behind the stream interface
+- [ ] P6.4 — ML-free anomaly baseline (per-identity typical paths/hours)
+- [ ] P6.5 — `pg_stat_activity` polling as a backup lineage signal
 
 ---
-
 ## 10. Implementation Notes (what actually exists)
 
 > Describe the **real** code here, not the plan. Update it whenever a task is completed.
@@ -542,23 +555,29 @@ vaultwatch/
 ## 12. Decision Log
 
 > Add an entry for every meaningful design choice or change of plan. Never delete entries;
-> mark superseded ones. Promote important ones to `docs/adr/` in Phase 6.
+> mark superseded ones. Promote important ones to `docs/adr/` in Phase 5 (P5.2).
 
 | # | Date | Decision | Alternatives | Rationale | Status |
 |---|---|---|---|---|---|
 | D-001 | 2026-12-22 | Go for all backend services | Rust | Author fluency, stdlib crypto, hashicorp/raft ecosystem | Accepted |
-| D-002 | 2026-12-22 | NATS JetStream for streaming | Kafka, RabbitMQ | Go-native, light to run locally, has KV store for correlator state. Kafka kept as P7.3 | Accepted |
+| D-002 | 2026-12-22 | NATS JetStream for streaming | Kafka, RabbitMQ | Go-native, light to run locally, has KV store for correlator state. Kafka kept as P6.3 | Accepted |
 | D-003 | 2026-12-22 | Per-node audit hash chains | Single global chain via Raft | Avoids putting audit writes through consensus; simpler verification | Accepted |
 | D-004 | 2026-12-22 | Secrets plane CP, detection plane AP | All-AP | Secret consistency > availability; detection tolerates lag | Accepted |
 | D-005 | 2026-12-22 | Dashboard uses BFF; browser never holds vw tokens | SPA with tokens in browser | Prevents token theft via XSS | Accepted |
 | D-006 | 2026-12-22 | Policies in YAML, not HCL | HCL | Fewer dependencies, familiar to reviewers | Accepted |
-| D-007 | 2026-12-22 | Single-node first, Raft in Phase 5 | Raft from day one | Delivers a demoable product sooner; storage interface keeps it swappable | Accepted |
+| D-007 | 2026-12-22 | Single-node first, Raft in Phase 5 | Raft from day one | Delivers a demoable product sooner; storage interface keeps it swappable | Accepted (Raft now Phase 4, per D-008) |
+| D-008 | 2026-12-22 | **Vertical slice first**: Phase 1 builds a thin version of every plane so the stolen-credential demo works early; later phases deepen | Layer-by-layer phases (original roadmap, commit `b33bfb1`) | Original order reached the headline demo at ~60% of total effort; slice reaches it at ~25% (rough estimate) and surfaces integration problems early | Accepted |
+| D-009 | 2026-12-22 | Start with Postgres + NATS only; events in Postgres behind `EventStore` interface; ClickHouse + MinIO deferred to Phase 4 and only if load tests justify | All five services from day one | Less to run and debug early; Postgres already required for dynamic creds | Accepted |
+| D-010 | 2026-12-22 | Audit WAL uses group commit (single writer, one fsync per batch of ≤128 entries / 2 ms) | fsync per request | Same durability guarantee per request; fsync cost shared, so throughput under concurrency is much higher | Accepted |
+| D-011 | 2026-12-22 | Sign audit checkpoints (chain head every 256 entries / 100 ms) instead of every entry | Ed25519 signature per entry | Certificate Transparency model: same tamper evidence via the hash chain, far less signing work | Accepted |
+| D-012 | 2026-12-22 | Keep hashicorp/raft for HA; etcd storage backend is the documented fallback | etcd as primary backend; OpenBao instead of own secrets plane | Raft FSM shows more depth; etcd is familiar and faster to ship if time is short. OpenBao rejected: removes the core of the project | Accepted |
+| D-013 | 2026-12-22 | Dev cert generator written in Go (`cmd/vw-devca`) | `step` CLI | No extra install; demonstrates x509 knowledge (resolves Q1) | Accepted |
 
 ---
 
 ## 13. Open Questions
 
-- [ ] Q1 — Use the `step` CLI for dev certs, or a small Go cert generator (fewer external tools)?
+- [x] Q1 — Use the `step` CLI for dev certs, or a small Go cert generator? → Go generator (D-013)
 - [ ] Q2 — Should the BFF be the Next.js server only, or a small Go service (reuses the Go client, easier SSE fan-out)?
 - [ ] Q3 — Audit WAL default when full: fail-closed for all requests, or only for writes?
 - [ ] Q4 — Project name final? ("VaultWatch" is a working name.)
@@ -570,3 +589,4 @@ vaultwatch/
 > One line per session: `YYYY-MM-DD — <agent/human> — <what changed> — <tasks touched>`
 
 - 2026-12-22 — Claude — Created AGENTS.md with full plan, specs, roadmap; repo initialized — (none)
+- 2026-12-22 — Claude — Re-planned roadmap to vertical slice (D-008); lean infra (D-009); audit group commit + signed checkpoints (D-010, D-011); HA fallback (D-012); Go dev CA (D-013); updated §3, §4, §5.6, §6.5, §9 — (none)
